@@ -43,3 +43,15 @@ def test_serve_keeps_request_urls_with_keys_out_of_logs(monkeypatch):
     monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
     cli.serve(host="127.0.0.1", port=0)
     assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
+
+
+def test_run_once_retries_instagram_until_caught_up(monkeypatch):
+    monkeypatch.setattr(service, "snapshot_many", lambda scope: {"snapshotted": 3, "skipped_fresh": 0, "retried": 0,
+                                                                "errors": {}, "instagram_pending": [1, 2, 3]})
+    monkeypatch.setattr(scheduler.time, "sleep", lambda s: None)
+    rounds = iter([{"done": 2, "remaining": [3]}, {"done": 1, "remaining": []}])
+    tried = []
+    monkeypatch.setattr(service, "instagram_catch_up", lambda ids: tried.append(list(ids)) or next(rounds))
+    res = scheduler.run_once()
+    assert tried == [[1, 2, 3], [3]]
+    assert res["instagram_pending"] == 0 and scheduler.last_status()["instagram_pending"] == 0

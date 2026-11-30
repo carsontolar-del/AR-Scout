@@ -36,8 +36,10 @@ MANUAL_METRICS = {
 
 
 class _Errors(list):
-    """Error messages from one operation; `transient` is set when any came from a network hiccup."""
+    """Error messages from one operation; `transient` is set when any came from a network hiccup, and
+    `instagram_limited` when Instagram's hourly limit stopped a lookup."""
     transient = False
+    instagram_limited = False
 
 
 def _try(errors: list[str], label: str, fn: Callable[[], Any]) -> Any:
@@ -47,6 +49,8 @@ def _try(errors: list[str], label: str, fn: Callable[[], Any]) -> Any:
         errors.append(f"{label}: {exc}")
         if isinstance(exc, TransientSourceError) and isinstance(errors, _Errors):
             errors.transient = True
+        if isinstance(exc, instagram.RateLimited) and isinstance(errors, _Errors):
+            errors.instagram_limited = True
     except Exception as exc:  # keep one flaky source from sinking the whole run
         errors.append(f"{label}: {type(exc).__name__}: {exc}")
     return None
@@ -374,14 +378,10 @@ def snapshot(artist_id: int) -> dict:
             if yt.get("title") and yt["title"] != a.get("youtube_title"):
                 db.upsert_artist({"youtube_title": yt["title"]}, artist_id)
 
-    if instagram.available() and (ig_user := _instagram_username(a)):
-        ig = _try(errors, "instagram", lambda: instagram.profile(ig_user))
-        if ig:
-            m["instagram.followers"], m["instagram.media_count"] = ig["followers"], ig["media_count"]
-            found = management.from_bio(ig.get("biography"), ig.get("website"))
-            if found:
-                db.upsert_artist({"instagram_bio": ig.get("biography"), "mgmt_auto": found["status"],
-                                  "mgmt_evidence": found["evidence"] or ""}, artist_id)
+    instagram_pending = False
+    if instagram.available() and _instagram_username(a):
+        m.update(_instagram_metrics(a, errors))
+        instagram_pending = errors.instagram_limited
 
     if a.get("wiki_title"):
         m["wikipedia.pageviews_30d"] = _try(errors, "wikipedia", lambda: wikipedia.pageviews(a["wiki_title"]))
@@ -394,7 +394,42 @@ def snapshot(artist_id: int) -> dict:
 
     db.add_snapshot(artist_id, m)
     return {"artist_id": artist_id, "metrics": {k: v for k, v in m.items() if v is not None},
-            "releases": rel, "errors": list(errors), "transient": errors.transient}
+            "releases": rel, "errors": list(errors), "transient": errors.transient,
+            "instagram_pending": instagram_pending}
+
+
+def _instagram_metrics(a: dict, errors: "_Errors") -> dict[str, float | None]:
+    """Followers and post count from Instagram; also reads management from the bio."""
+    ig = _try(errors, "instagram", lambda: instagram.profile(_instagram_username(a)))
+    if not ig:
+        return {}
+    found = management.from_bio(ig.get("biography"), ig.get("website"))
+    if found:
+        db.upsert_artist({"instagram_bio": ig.get("biography"), "mgmt_auto": found["status"],
+                          "mgmt_evidence": found["evidence"] or ""}, a["id"])
+    return {"instagram.followers": ig["followers"], "instagram.media_count": ig["media_count"]}
+
+
+def instagram_catch_up(artist_ids: list[int]) -> dict:
+    """Look up Instagram again for artists a run missed because of the hourly limit. Stops at the next limit;
+    returns the ids still missing so the caller can try again later."""
+    remaining = list(artist_ids)
+    done = 0
+    while remaining and instagram.available() and not instagram.paused():
+        a = db.get_artist(remaining[0])
+        if not a or a.get("archived_at") or not _instagram_username(a):
+            remaining.pop(0)
+            continue
+        errors = _Errors()
+        m = _instagram_metrics(a, errors)
+        if errors.instagram_limited:
+            break
+        remaining.pop(0)
+        if m:
+            db.add_snapshot(a["id"], m)
+            done += 1
+    _set_run_failures("instagram", len(remaining))
+    return {"done": done, "remaining": remaining}
 
 
 def relink_all(progress: Callable[[str], None] | None = None) -> dict:
@@ -506,7 +541,7 @@ def snapshot_many(scope: str = "watchlist", stale_hours: float = STALE_HOURS,
     network hiccup are tried once more at the end, after `retry_wait` seconds, so a brief Wi-Fi drop doesn't
     leave a gap in that day's numbers."""
     artists = db.all_artists(watchlist_only=(scope == "watchlist"))
-    done, skipped, errors, again = 0, 0, {}, []
+    done, skipped, errors, again, ig_pending = 0, 0, {}, [], []
     for a in artists:
         age = _last_snapshot_age_hours(a["id"])
         if age is not None and age < stale_hours:
@@ -520,6 +555,8 @@ def snapshot_many(scope: str = "watchlist", stale_hours: float = STALE_HOURS,
             errors[a["name"]] = res["errors"]
         if res["transient"]:
             again.append(a)
+        if res.get("instagram_pending"):
+            ig_pending.append(a["id"])
     if again:
         time.sleep(retry_wait)
         for a in again:
@@ -530,7 +567,8 @@ def snapshot_many(scope: str = "watchlist", stale_hours: float = STALE_HOURS,
                 errors[a["name"]] = res["errors"]
             else:
                 errors.pop(a["name"], None)
-    result = {"snapshotted": done, "skipped_fresh": skipped, "retried": len(again), "errors": errors}
+    result = {"snapshotted": done, "skipped_fresh": skipped, "retried": len(again), "errors": errors,
+              "instagram_pending": ig_pending}
     if done:
         _record_run(result)
     return result
@@ -551,6 +589,25 @@ def _record_run(result: dict) -> None:
     try:
         path.write_text(json.dumps({"finished": db.now(), "snapshotted": result["snapshotted"],
                                     "failures": _source_failures(result["errors"])}))
+    except OSError:
+        pass
+
+
+def _set_run_failures(source: str, count: int) -> None:
+    """Update one source's failure count in the latest run record (after a later catch-up fixed some)."""
+    path = settings.db_path.parent / ".last_snapshot_run.json"
+    try:
+        run = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return
+    failures = run.get("failures") or {}
+    if count:
+        failures[source] = count
+    else:
+        failures.pop(source, None)
+    run["failures"] = failures
+    try:
+        path.write_text(json.dumps(run))
     except OSError:
         pass
 

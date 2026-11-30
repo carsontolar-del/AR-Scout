@@ -80,3 +80,45 @@ def test_manual_account_replaces_old_history(tmp_db, monkeypatch):
 def test_big_instagram_following_counts_as_big():
     assert scoring.headroom_score({"lastfm.listeners": 30_000}) == 1.0
     assert scoring.headroom_score({"lastfm.listeners": 30_000, "instagram.followers": 2_500_000}) == 0.0
+
+
+def test_rate_limit_pauses_lookups_for_an_hour(ig_settings, monkeypatch):
+    calls = []
+    def fail(*_, **__):
+        calls.append(1)
+        raise SourceError('graph.facebook.com HTTP 400: {"error":{"message":"(#4) Application request limit reached","code":4}}')
+    monkeypatch.setattr(instagram, "get_json", fail)
+    with pytest.raises(instagram.RateLimited):
+        instagram.profile("one")
+    with pytest.raises(instagram.RateLimited):
+        instagram.profile("two")
+    assert len(calls) == 1 and instagram.paused()
+
+
+def _limited_after(n):
+    """A fake profile() that works n times, then hits the hourly limit."""
+    seen = []
+    def profile(u):
+        if len(seen) >= n:
+            raise instagram.RateLimited("limit")
+        seen.append(u)
+        return {"username": u, "followers": 1_000 + len(seen), "media_count": 10}
+    return profile, seen
+
+
+def test_run_marks_limited_artists_and_catch_up_fills_them_in(monkeypatch):
+    for mod in (service.lastfm, service.youtube, service.spotify):
+        monkeypatch.setattr(mod, "available", lambda: False)
+    monkeypatch.setattr(service.instagram, "available", lambda: True)
+    ids = [db.upsert_artist({"name": f"Act {i}", "instagram_username": f"act{i}"}) for i in range(5)]
+
+    profile, _ = _limited_after(2)
+    monkeypatch.setattr(service.instagram, "profile", profile)
+    res = service.snapshot_many("all", retry_wait=0)
+    assert res["snapshotted"] == 5 and res["instagram_pending"] == ids[2:]
+
+    profile, seen = _limited_after(2)  # an hour later: two more fit before the limit again
+    monkeypatch.setattr(service.instagram, "profile", profile)
+    res = service.instagram_catch_up(res["instagram_pending"])
+    assert res == {"done": 2, "remaining": ids[4:]}
+    assert db.latest_metrics(ids[2])["instagram.followers"] == 1_001

@@ -20,6 +20,7 @@ from .config import settings
 
 log = logging.getLogger("ar_scout.scheduler")
 CATCH_UP_AFTER_HOURS = 26  # data this stale at start-up means a run was missed: do it now
+INSTAGRAM_RETRIES = 6      # hourly tries for artists the daily run missed because of Instagram's hourly limit
 
 
 def configured() -> tuple[dtime, ZoneInfo] | None:
@@ -70,13 +71,31 @@ def run_once() -> dict | None:
             service.run_due_searches()
             status = {"started": started, "finished": db.now(), "ok": True, "snapshotted": res["snapshotted"],
                       "skipped": res["skipped_fresh"], "retried": res["retried"], "errors": len(res["errors"]),
-                      "backup": backup["path"]}
+                      "backup": backup["path"], "instagram_pending": len(res.get("instagram_pending") or [])}
+            pending = list(res.get("instagram_pending") or [])
         except Exception as exc:  # keep the scheduler alive; the next day tries again
             log.exception("daily snapshot failed")
             status = {"started": started, "finished": db.now(), "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            pending = []
         _status_path().write_text(json.dumps(status))
         log.info("daily snapshot: %s", status)
-        return status
+    if pending:
+        status["instagram_pending"] = instagram_catch_up(pending)
+        _status_path().write_text(json.dumps(status))
+    return status
+
+
+def instagram_catch_up(pending: list[int], wait: float = 3700, tries: int = INSTAGRAM_RETRIES) -> int:
+    """Retry Instagram for artists the run missed, once an hour, until done or out of tries. Returns how many
+    are still missing."""
+    for _ in range(tries):
+        if not pending:
+            break
+        time.sleep(wait)
+        res = service.instagram_catch_up(pending)
+        pending = res["remaining"]
+        log.info("instagram catch-up: %d added, %d still waiting", res["done"], len(pending))
+    return len(pending)
 
 
 def _loop(at: dtime, tz: ZoneInfo) -> None:

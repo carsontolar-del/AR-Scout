@@ -8,12 +8,33 @@ Needs a Facebook User access token with instagram_basic, instagram_manage_insigh
 from __future__ import annotations
 
 import re
+import time
 
 from ..config import settings
 from ..http import SourceError, get_json
 
 # Paths on instagram.com that aren't profiles.
 _RESERVED = {"p", "reel", "reels", "explore", "stories", "tv", "accounts", "about", "developer", "legal"}
+
+
+# Business Discovery allows about 200 lookups an hour per token. Once Instagram says the limit is reached, further
+# calls only fail (and may count against the limit), so lookups pause for an hour and the missed artists are
+# retried later (service.instagram_catch_up).
+PAUSE_SECONDS = 3600
+_paused_until = 0.0
+
+
+class RateLimited(SourceError):
+    """Instagram's hourly limit was reached; try again after `paused_until`."""
+
+
+def paused() -> bool:
+    return time.time() < _paused_until
+
+
+def _pause() -> None:
+    global _paused_until
+    _paused_until = time.time() + PAUSE_SECONDS
 
 
 class NotDiscoverable(SourceError):
@@ -45,6 +66,8 @@ def profile(username: str) -> dict:
     accounts and SourceError for setup problems (expired token, missing permission, rate limit)."""
     if not available():
         raise SourceError("INSTAGRAM_ACCESS_TOKEN / INSTAGRAM_BUSINESS_ID not set")
+    if paused():
+        raise RateLimited("Instagram rate limit reached: paused for an hour, missed artists are retried then")
     fields = f"business_discovery.username({username}){{username,name,followers_count,media_count,biography,website}}"
     try:
         data = get_json(f"{_base()}/{settings.instagram_business_id}",
@@ -75,7 +98,8 @@ def _explain(exc: SourceError, username: str) -> SourceError:
     if code == 190 or "Error validating access token" in msg or "Invalid OAuth access token" in msg:
         return SourceError("Instagram access token expired or invalid: generate a new one (see .env.example)")
     if code in (4, 17, 32, 613):
-        return SourceError("Instagram rate limit reached: try again in an hour")
+        _pause()
+        return RateLimited("Instagram rate limit reached: paused for an hour, missed artists are retried then")
     if code in (10, 200):
         return SourceError("Instagram token is missing a permission: needs instagram_basic, "
                            "instagram_manage_insights and pages_read_engagement")

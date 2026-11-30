@@ -70,6 +70,9 @@ Reported beside the score, not in it:
   `uv run ar-scout serve` starts the dashboard at http://127.0.0.1:8787.
 - The daily job (`ar-scout snapshot all`) skips artists snapshotted in the last 6h, retries network failures once,
   then backs up the database to `data/backups/` (or `AR_SCOUT_BACKUP_DIR`), keeping 14 days.
+  Instagram allows ~200 lookups an hour per token: on its limit, lookups pause for an hour and the hosted job
+  retries the missed artists hourly (up to 6 times). Only one machine should run the daily job (the laptop's
+  launchd job is disabled now that Render runs it).
 - Hosting (Render, `render.yaml`): sign-in turns on when `AR_SCOUT_TEAM_PASSWORD` / `AR_SCOUT_ADMIN_PASSWORD` are set
   (`web/auth.py`; admin-only routes use `Depends(admin_only)`); `AR_SCOUT_DAILY_AT` runs the daily snapshot inside
   the app (`scheduler.py`); `ar-scout upload-db URL` moves a laptop's history to the host.
