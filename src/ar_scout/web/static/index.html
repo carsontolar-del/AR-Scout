@@ -851,11 +851,11 @@ function remembered(name, defaults, skip = []) {
 }
 const resetTo = (state, defaults) => Object.assign(state, structuredClone(defaults));
 
-// First visit opens on small acts by YouTube size, the view scouting starts from.
-const LB_DEFAULTS = { genre: "", max: "20000", platform: "youtube", mgmt: "", archived: false, hideReview: true, hideElectronic: true, window: "30", sort: { key: "score", dir: -1 } };
+// First visit opens on every artist: the size cap in the score already sinks established acts.
+const LB_DEFAULTS = { genre: "", max: "", platform: "youtube", mgmt: "", archived: false, hideReview: true, hideElectronic: true, window: "30", sort: { key: "score", dir: -1 } };
 // Artists whose linked accounts are under review don't lead rankings until someone checks them.
 const underReview = r => r.review?.length && !r.verified;
-const lb = remembered("leaderboard", LB_DEFAULTS);
+const lb = remembered("leaderboard-v2", LB_DEFAULTS);
 let lbRows = null, mvRows = [], wlRows = [];
 // Management filter shared by the leaderboard and Movers. "Unknown" counts as possibly unmanaged.
 // Electronic acts (by top tags, decided on the server) are hidden by default; the team's watchlist always shows.
