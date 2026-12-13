@@ -55,3 +55,34 @@ def test_artists_without_growth_history_rank_below_those_with_it(tmp_db):
     assert by["Brand new"]["provisional"] and not by["Has a trend"]["provisional"]
     assert by["Brand new"]["score"] > by["Has a trend"]["score"]
     assert [r["name"] for r in rows] == ["Has a trend", "Brand new"]
+
+
+def test_bulk_scoring_matches_scoring_one_artist_at_a_time(tmp_db):
+    a = _artist("Grower", 1, **{"lastfm.listeners": 9_000, "deezer.fans": 400})
+    _artist("Other", 2, **{"lastfm.listeners": 50_000, "youtube.subscribers": 3_000})
+    for day, (lf, dz) in enumerate([(9_500, 430), (10_400, 470), (11_800, 520)], start=1):
+        db.add_snapshot(a, {"lastfm.listeners": lf, "deezer.fans": dz}, taken_at=f"2026-11-{day + 1:02d}T09:00:00+00:00")
+    db.add_snapshot(a, {"lastfm.listeners": 8_000}, taken_at="2026-10-01T09:00:00+00:00")  # older, added later
+
+    histories = db.all_histories()
+    for artist in db.all_artists():
+        one = service.score_artist(artist)
+        bulk = service.score_artist(artist, rows=histories.get(artist["id"], []))
+        assert bulk["metrics"] == one["metrics"] and bulk["score"] == one["score"]
+
+
+def test_simultaneous_requests_score_everyone_once(tmp_db, monkeypatch):
+    import threading
+    _artist("Band", 1, **{"lastfm.listeners": 9_000})
+    runs, real = [], service._score_all
+    def slow(*args):
+        runs.append(1)
+        threading.Event().wait(0.2)  # long enough for the other requests to arrive mid-run
+        return real(*args)
+    monkeypatch.setattr(service, "_score_all", slow)
+    threads = [threading.Thread(target=service.leaderboard) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(runs) == 1

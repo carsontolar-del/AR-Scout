@@ -79,10 +79,18 @@ def run_once() -> dict | None:
             pending = []
         _status_path().write_text(json.dumps(status))
         log.info("daily snapshot: %s", status)
+        _warm()
     if pending:
         status["instagram_pending"] = instagram_catch_up(pending)
         _status_path().write_text(json.dumps(status))
     return status
+
+
+def _warm() -> None:
+    try:
+        service.warm_scores()
+    except Exception:  # only a speed-up: a failure here mustn't stop the job
+        log.exception("warming the leaderboard cache failed")
 
 
 def instagram_catch_up(pending: list[int], wait: float = 3700, tries: int = INSTAGRAM_RETRIES) -> int:
@@ -94,6 +102,7 @@ def instagram_catch_up(pending: list[int], wait: float = 3700, tries: int = INST
         time.sleep(wait)
         res = service.instagram_catch_up(pending)
         pending = res["remaining"]
+        _warm()
         log.info("instagram catch-up: %d added, %d still waiting", res["done"], len(pending))
     return len(pending)
 

@@ -78,6 +78,8 @@ Reported beside the score, not in it:
   the app (`scheduler.py`); `ar-scout upload-db URL` moves a laptop's history to the host.
 - Leaderboard scores are cached in `service._scored` until `db.data_version()` changes (triggers bump it on any
   write to artists, snapshots or watchlist, from any process). New tables that scores read need a trigger too.
+  A re-score loads all snapshots in one query (`db.all_histories`), runs under a lock so simultaneous requests
+  share it, and is warmed after the daily job (`service.warm_scores`): on Render's CPU one cold re-score is ~4 s.
 - Tests run on a throwaway database and backup folder (`tests/conftest.py`); keep new settings paths patched there.
 - Code layout: `sources/` (one module per API) → `service.py` (resolve/snapshot/score/discover) →
   `mcp_server.py`, `cli.py`, `web/app.py` (thin front-ends over service).

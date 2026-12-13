@@ -298,6 +298,21 @@ def history(artist_id: int, metric: str | None = None) -> list[dict]:
         return [dict(r) for r in c.execute(q + " ORDER BY taken_at", args)]
 
 
+def all_histories() -> dict[int, list[dict]]:
+    """Every artist's snapshots in one query (artist_id -> rows ordered by time), for scoring everyone at once:
+    one query per artist is what made the leaderboard slow on a hosted disk."""
+    out: dict[int, list[dict]] = {}
+    with connect() as c:
+        for r in c.execute("SELECT artist_id, taken_at, metric, value FROM snapshots ORDER BY artist_id, taken_at"):
+            out.setdefault(r["artist_id"], []).append({"taken_at": r["taken_at"], "metric": r["metric"], "value": r["value"]})
+    return out
+
+
+def latest_from_history(rows: list[dict]) -> dict[str, float]:
+    """latest_metrics() computed from history() rows: each metric's value at its newest snapshot."""
+    return {r["metric"]: r["value"] for r in rows}  # rows are oldest first, so the newest wins
+
+
 def set_archived(artist_id: int, when: str | None) -> None:
     with connect() as c:
         c.execute("UPDATE artists SET archived_at = ?, updated_at = ? WHERE id = ?", (when, now(), artist_id))

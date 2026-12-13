@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
@@ -625,9 +626,9 @@ SOURCE_PROBLEM_SHARE = 0.10
 
 # --------------------------------------------------------------------------- scoring / reports
 
-def _history_by_metric(artist_id: int) -> dict[str, list[tuple[str, float]]]:
+def _history_by_metric(artist_id: int, rows: list[dict] | None = None) -> dict[str, list[tuple[str, float]]]:
     out: dict[str, list[tuple[str, float]]] = {}
-    for h in db.history(artist_id):
+    for h in db.history(artist_id) if rows is None else rows:
         out.setdefault(h["metric"], []).append((h["taken_at"], h["value"]))
     return out
 
@@ -680,9 +681,12 @@ def review_issues(artist: dict, metrics: dict, history: dict[str, list[tuple[str
 PLATFORM_NAMES = {"youtube": "YouTube", "lastfm": "Last.fm", "deezer": "Deezer", "instagram": "Instagram"}
 
 
-def score_artist(artist: dict, window_days: int = 30) -> dict:
-    metrics = db.latest_metrics(artist["id"])
-    history = _history_by_metric(artist["id"])
+def score_artist(artist: dict, window_days: int = 30, rows: list[dict] | None = None) -> dict:
+    """rows: the artist's snapshots if already loaded (db.all_histories), so scoring everyone takes one query."""
+    if rows is None:
+        metrics, history = db.latest_metrics(artist["id"]), _history_by_metric(artist["id"])
+    else:
+        metrics, history = db.latest_from_history(rows), _history_by_metric(artist["id"], rows)
     label = artist.get("latest_label")
     findings = review_findings(artist, metrics, history)
     # A flagged platform's numbers stay on the page but don't count until a person fixes or verifies the artist.
@@ -866,6 +870,7 @@ def leaderboard(limit: int = 25, watchlist_only: bool = False, window_days: int 
 # Scoring every artist is the slow part of a page load, so it's cached until the data changes (db.data_version,
 # bumped by triggers from any process) or the day turns over (release recency depends on today's date).
 _score_cache: dict[tuple, list] = {}
+_score_lock = threading.Lock()
 
 
 def _all_ids() -> set[int]:
@@ -878,13 +883,30 @@ def _scored(watchlist_only: bool, window_days: int, archived: bool) -> list[tupl
     key = (str(settings.db_path), version, date.today().isoformat(), watchlist_only, window_days, archived)
     if key in _score_cache:
         return _score_cache[key]
+    # A page load asks for the leaderboard several times at once. Without the lock each request scored everyone
+    # in parallel and they slowed each other down (3 at once took 27 s on the host instead of 4 s for one).
+    with _score_lock:
+        if key in _score_cache:
+            return _score_cache[key]
+        return _score_all(key, watchlist_only, window_days, archived)
+
+
+def warm_scores() -> None:
+    """Score everyone now, after a batch of writes (the daily job), so the first page load doesn't wait for it.
+    Warms what the dashboard asks for on every load: all artists and the watchlist, 30-day window."""
+    for watchlist_only in (False, True):
+        _scored(watchlist_only, 30, False)
+
+
+def _score_all(key: tuple, watchlist_only: bool, window_days: int, archived: bool) -> list[tuple[dict, dict, list[str]]]:
     for old in [k for k in _score_cache if k[:3] != key[:3]]:
         del _score_cache[old]
     coverage = db.snapshot_summary()
+    histories = db.all_histories()
     out = []
     pool = db.all_artists(watchlist_only=watchlist_only, include_archived=archived)
     for a in (x for x in pool if not archived or x.get("archived_at")):
-        s = score_artist(a, window_days)
+        s = score_artist(a, window_days, histories.get(a["id"], []))
         cov = coverage.get(a["id"], {})
         out.append(({
             "id": a["id"], "name": a["name"], "status": a.get("status"), "genres": (a.get("genres") or [])[:3],
